@@ -17,7 +17,7 @@ func TestLockOpenedStaleFile(t *testing.T) {
 		t.Cleanup(func() { checkNativeLock(t, root.Close()) })
 		stale, err := openLockFile(root, "lock")
 		checkNativeLock(t, err)
-		defer func() { _ = stale.Close() }()
+		t.Cleanup(func() { _ = stale.Close() })
 		// Model the old holder having unlinked the file before this
 		// descriptor obtains its lock.
 		checkNativeLock(t, root.Remove("lock"))
@@ -32,7 +32,7 @@ func TestLockOpenedStaleFile(t *testing.T) {
 		if replace {
 			next, nextErr := lockOS(root, "lock")
 			checkNativeLock(t, nextErr)
-			defer func() { checkNativeLock(t, next.Close()) }()
+			t.Cleanup(func() { checkNativeLock(t, next.Close()) })
 		}
 		release, retry, err := lockOpenedFile(root, "lock", stale)
 		if release != nil {
