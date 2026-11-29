@@ -7,16 +7,32 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 )
 
 var errLockPathChanged = errors.New("lock path changed during acquisition")
 
-func lockOS(root *os.Root, name string) (io.Closer, error) {
+func lockOS(parent *os.Root, name string) (io.Closer, error) {
+	// The lock owns its own directory handle, so releasing it still unlinks
+	// the file after the caller closes the filesystem it came from.
+	root, err := parent.OpenRoot(filepath.Dir(name))
+	if err != nil {
+		return nil, err
+	}
+	l, err := lockIn(root, filepath.Base(name))
+	if err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	return l, nil
+}
+
+func lockIn(root *os.Root, name string) (io.Closer, error) {
 	const attempts = 16
 	for range attempts {
 		file, err := openLockFile(root, name)
-		if errors.Is(err, errLockPathChanged) {
+		// A holder may unlink the path while the open resolves it.
+		if errors.Is(err, errLockPathChanged) || errors.Is(err, fs.ErrNotExist) {
 			runtime.Gosched()
 			continue
 		}
@@ -34,7 +50,7 @@ func lockOS(root *os.Root, name string) (io.Closer, error) {
 				// Windows, Root.Remove prefers POSIX deletion and falls
 				// back to ordinary deletion on unsupported filesystems.
 				_ = root.Remove(name)
-				return release()
+				return errors.Join(release(), root.Close())
 			}}, nil
 		}
 		runtime.Gosched()

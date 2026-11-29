@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -391,5 +393,19 @@ func TestMemoryFSCrash(t *testing.T) {
 	check(t, lock.Close())
 	if _, err := f.Lock("moved/lock"); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("stale closer released current lock: %v", err)
+	}
+}
+
+func TestLockOutlivesFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	check(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
+	fsys, err := rt.OpenOSFS(dir)
+	check(t, err)
+	lock, err := fsys.Lock(filepath.Join("sub", "lock"))
+	check(t, err)
+	check(t, fsys.Close())
+	check(t, lock.Close())
+	if _, err := os.Stat(filepath.Join(dir, "sub", "lock")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("lock file after release: %v", err)
 	}
 }
