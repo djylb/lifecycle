@@ -401,7 +401,7 @@ func TestLockOutlivesFilesystem(t *testing.T) {
 	check(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
 	fsys, err := rt.OpenOSFS(dir)
 	check(t, err)
-	lock, err := fsys.Lock(filepath.Join("sub", "lock"))
+	lock, err := fsys.Lock("sub/lock")
 	check(t, err)
 	check(t, fsys.Close())
 	check(t, lock.Close())

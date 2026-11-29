@@ -7,7 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"runtime"
 )
 
@@ -16,11 +16,11 @@ var errLockPathChanged = errors.New("lock path changed during acquisition")
 func lockOS(parent *os.Root, name string) (io.Closer, error) {
 	// The lock owns its own directory handle, so releasing it still unlinks
 	// the file after the caller closes the filesystem it came from.
-	root, err := parent.OpenRoot(filepath.Dir(name))
+	root, err := parent.OpenRoot(path.Dir(name))
 	if err != nil {
 		return nil, err
 	}
-	l, err := lockIn(root, filepath.Base(name))
+	l, err := lockIn(root, path.Base(name))
 	if err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
