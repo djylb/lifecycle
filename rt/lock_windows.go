@@ -5,35 +5,56 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+	"unsafe"
 )
 
 //nolint:gochecknoglobals // Share the loaded system procedures across lock operations.
 var (
-	kernel32   = syscall.NewLazyDLL("kernel32.dll")
-	lockFile   = kernel32.NewProc("LockFile")
-	unlockFile = kernel32.NewProc("UnlockFile")
+	kernel32     = syscall.NewLazyDLL("kernel32.dll")
+	lockFileEx   = kernel32.NewProc("LockFileEx")
+	unlockFileEx = kernel32.NewProc("UnlockFileEx")
 )
 
-func acquireLock(file *os.File) error {
-	const lockViolation = syscall.Errno(33)
-	err := callLock(file, lockFile)
-	if errors.Is(err, lockViolation) {
-		return errors.Join(fs.ErrExist, err)
-	}
-	return err
+func openLockFile(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 }
 
-func releaseLock(file *os.File) error { return callLock(file, unlockFile) }
+// os.Root opens handles with FILE_SHARE_DELETE and Remove requests POSIX
+// deletion semantics, so the path can be unlinked before this handle closes.
+func acquireOSLock(file *os.File, _ fs.FileInfo) (func() error, error) {
+	const lockViolation = syscall.Errno(33)
+	if err := callLock(file, true); err != nil {
+		if errors.Is(err, lockViolation) {
+			err = errors.Join(fs.ErrExist, err)
+		}
+		return nil, errors.Join(err, file.Close())
+	}
+	return func() error {
+		return errors.Join(callLock(file, false), file.Close())
+	}, nil
+}
 
-func callLock(file *os.File, proc *syscall.LazyProc) error {
+func callLock(file *os.File, acquire bool) error {
+	const (
+		failImmediately = 1
+		exclusive       = 2
+	)
 	raw, err := file.SyscallConn()
 	if err != nil {
 		return err
 	}
 	var lockErr error
 	err = raw.Control(func(fd uintptr) {
-		// Reserve one byte at offset zero. The byte can lie beyond EOF.
-		if ok, _, callErr := proc.Call(fd, 0, 0, 1, 0); ok == 0 {
+		// Reserve one byte at offset zero, including on empty files.
+		var offset syscall.Overlapped
+		var ok uintptr
+		var callErr error
+		if acquire {
+			ok, _, callErr = lockFileEx.Call(fd, failImmediately|exclusive, 0, 1, 0, uintptr(unsafe.Pointer(&offset))) //nolint:gosec // The Windows API takes an OVERLAPPED pointer.
+		} else {
+			ok, _, callErr = unlockFileEx.Call(fd, 0, 1, 0, uintptr(unsafe.Pointer(&offset))) //nolint:gosec // The Windows API takes an OVERLAPPED pointer.
+		}
+		if ok == 0 {
 			lockErr = callErr
 		}
 	})

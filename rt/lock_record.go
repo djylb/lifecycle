@@ -4,9 +4,9 @@ package rt
 
 import (
 	"errors"
-	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 )
@@ -36,39 +36,24 @@ type recordLock struct {
 	extra []*os.File
 }
 
-func lockRecord(root *os.Root, name string) (io.Closer, error) {
+func openLockFile(root *os.Root, name string) (*os.File, error) {
+	// Refuse known local contention without opening a descriptor that would
+	// have to stay open until release. The post-open guard still handles races.
 	if info, err := root.Stat(name); err == nil {
 		if id, ok := recordLockIdentity(info); ok {
 			recordLocks.mu.Lock()
-			_, held := recordLocks.held[id]
+			held := recordLocks.held[id] != nil
 			recordLocks.mu.Unlock()
 			if held {
-				return nil, recordLockError(name, fs.ErrExist)
+				return nil, &fs.PathError{Op: lockOp, Path: name, Err: fs.ErrExist}
 			}
 		}
 	}
-
-	file, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := lockRecordFile(file)
-	if err != nil {
-		return nil, recordLockError(name, err)
-	}
-	return lock, nil
+	return root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 }
 
-func recordLockError(name string, err error) error {
-	return &fs.PathError{Op: "lock", Path: name, Err: err}
-}
-
-// lockRecordFile consumes file, including on failure.
-func lockRecordFile(file *os.File) (*fileLock, error) {
-	info, err := file.Stat()
-	if err != nil {
-		return nil, errors.Join(err, file.Close())
-	}
+// acquireOSLock consumes file, including on failure.
+func acquireOSLock(file *os.File, info fs.FileInfo) (func() error, error) {
 	id, ok := recordLockIdentity(info)
 	if !ok {
 		return nil, errors.Join(fs.ErrInvalid, file.Close())
@@ -83,7 +68,7 @@ func lockRecordFile(file *os.File) (*fileLock, error) {
 	recordLocks.held[id] = entry
 	recordLocks.mu.Unlock()
 
-	release := func() error {
+	closeFiles := func() error {
 		err := file.Close()
 		for {
 			recordLocks.mu.Lock()
@@ -98,26 +83,29 @@ func lockRecordFile(file *os.File) (*fileLock, error) {
 			for _, file := range extra {
 				err = errors.Join(err, file.Close())
 			}
+			runtime.Gosched()
 		}
 	}
-	if err := setRecordLock(file); err != nil {
-		return nil, errors.Join(err, release())
+	if err := setRecordLock(file, syscall.F_WRLCK); err != nil {
+		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAGAIN) {
+			err = errors.Join(fs.ErrExist, err)
+		}
+		return nil, errors.Join(err, closeFiles())
 	}
-	return &fileLock{release: release}, nil
+	return func() error {
+		return errors.Join(setRecordLock(file, syscall.F_UNLCK), closeFiles())
+	}, nil
 }
 
-func setRecordLock(file *os.File) error {
+func setRecordLock(file *os.File, kind int16) error {
 	raw, err := file.SyscallConn()
 	if err != nil {
 		return err
 	}
 	var lockErr error
 	err = raw.Control(func(fd uintptr) {
-		lock := syscall.Flock_t{Type: syscall.F_WRLCK}
+		lock := syscall.Flock_t{Type: kind}
 		lockErr = syscall.FcntlFlock(fd, syscall.F_SETLK, &lock)
 	})
-	if errors.Is(lockErr, syscall.EACCES) || errors.Is(lockErr, syscall.EAGAIN) {
-		lockErr = errors.Join(fs.ErrExist, lockErr)
-	}
 	return errors.Join(err, lockErr)
 }

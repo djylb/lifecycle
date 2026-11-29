@@ -296,10 +296,9 @@ func (f *MemoryFS) Glob(pattern string) ([]string, error) {
 	return glob(memoryView{f}, pattern)
 }
 
-// Lock acquires a nonblocking, exclusive lock. The file remains after release.
+// Lock acquires a nonblocking, exclusive lock and removes its file on release.
 func (f *MemoryFS) Lock(name string) (io.Closer, error) {
-	const op = "lock"
-	if err := checkName(op, name); err != nil {
+	if err := checkName(lockOp, name); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
@@ -307,22 +306,25 @@ func (f *MemoryFS) Lock(name string) (io.Closer, error) {
 	entry := f.entry(name)
 	if entry == nil {
 		if err := f.directory(path.Dir(name)); err != nil {
-			return nil, &fs.PathError{Op: op, Path: name, Err: err}
+			return nil, &fs.PathError{Op: lockOp, Path: name, Err: err}
 		}
 		entry = &memoryEntry{mode: 0o600}
 		f.put(name, entry)
 	}
 	if entry.mode.IsDir() {
-		return nil, &fs.PathError{Op: op, Path: name, Err: errIsDir}
+		return nil, &fs.PathError{Op: lockOp, Path: name, Err: errIsDir}
 	}
 	if entry.locked {
-		return nil, &fs.PathError{Op: op, Path: name, Err: fs.ErrExist}
+		return nil, &fs.PathError{Op: lockOp, Path: name, Err: fs.ErrExist}
 	}
 	entry.locked = true
 	generation := f.generation
 	return &fileLock{release: func() error {
 		f.mu.Lock()
 		if generation == f.generation {
+			if f.entry(name) == entry {
+				delete(f.entries, name)
+			}
 			entry.locked = false
 		}
 		f.mu.Unlock()

@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/djylb/lifecycle/rt"
@@ -103,15 +105,78 @@ func checkFS(t *testing.T, f testFS) {
 		t.Fatalf("contended lock = %v", gotErr)
 	}
 	check(t, lock.Close())
+	checkLockAbsent(t, f, "dir/lock")
 	next, err := f.Lock("dir/lock")
 	check(t, err)
-	defer func() { check(t, next.Close()) }()
+	defer func() { _ = next.Close() }()
 	if err := lock.Close(); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("double close = %v", err)
 	}
 	if _, gotErr := f.Lock("dir/lock"); !errors.Is(gotErr, fs.ErrExist) {
 		t.Fatalf("old closer released a new lock: %v", gotErr)
 	}
+	check(t, next.Close())
+	checkLockAbsent(t, f, "dir/lock")
+}
+
+func checkLockAbsent(t *testing.T, f rt.FS, name string) {
+	t.Helper()
+	if _, err := f.Stat(name); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Stat(%q) after release = %v, want fs.ErrNotExist", name, err)
+	}
+}
+
+func TestLockContention(t *testing.T) {
+	dir := t.TempDir()
+	f, err := rt.OpenOSFS(dir)
+	check(t, err)
+	t.Cleanup(func() { check(t, f.Close()) })
+	first, err := f.Lock("lock")
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip(err)
+	}
+	check(t, err)
+	check(t, first.Close())
+
+	const workers, iterations = 8, 250
+	var active atomic.Int32
+	var group sync.WaitGroup
+	start := make(chan struct{})
+	var contenders [workers]*rt.OSFS
+	for i := range contenders {
+		other, err := rt.OpenOSFS(dir)
+		check(t, err)
+		t.Cleanup(func() { check(t, other.Close()) })
+		contenders[i] = other
+	}
+	for _, other := range contenders {
+		group.Go(func() {
+			<-start
+			for range iterations {
+				lock, err := other.Lock("lock")
+				switch {
+				case errors.Is(err, fs.ErrExist):
+				case err != nil:
+					t.Error(err)
+					return
+				default:
+					if active.Add(1) != 1 {
+						t.Error("concurrent lock holders")
+					}
+					runtime.Gosched()
+					active.Add(-1)
+					if err := lock.Close(); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				runtime.Gosched()
+			}
+		})
+	}
+	close(start)
+	group.Wait()
+	checkLockAbsent(t, f, "lock")
 }
 
 func assertFile(t *testing.T, f rt.FS, name, want string) {

@@ -289,6 +289,10 @@ replacement. Check for `rt.ErrNotDurable` with `errors.Is` when a replacement
 is visible but its directory sync failed. Use `MkdirAll` to create parent
 directories before publishing and `rt.OpenOSFSReadOnly` for read-only access.
 
+Use `FS.Lock` with a dedicated path and close the returned handle to release
+the lock. The lock file is intended to exist only while held. If removal fails,
+the next acquisition reuses the file. Contention returns `fs.ErrExist`.
+
 Call `MemoryFS.Crash` to test recovery. Directory sync persists immediate
 entries, and file sync persists contents. Sync a new directory's parent to
 persist its name.

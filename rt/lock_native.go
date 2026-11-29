@@ -1,4 +1,4 @@
-//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || windows
+//go:build aix || darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd || solaris || windows
 
 package rt
 
@@ -7,25 +7,56 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 )
 
 func lockOS(root *os.Root, name string) (io.Closer, error) {
-	file, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err == nil {
-		if info.Mode().IsRegular() {
-			err = acquireLock(file)
-		} else {
-			err = fs.ErrInvalid
+	const attempts = 16
+	for range attempts {
+		file, err := openLockFile(root, name)
+		if err != nil {
+			return nil, err
 		}
+		release, retry, err := lockOpenedFile(root, name, file)
+		if err != nil {
+			return nil, &fs.PathError{Op: lockOp, Path: name, Err: err}
+		}
+		if !retry {
+			return &fileLock{release: func() error {
+				// Unlink while the old file is still locked. A contender
+				// that opened it earlier must verify its identity.
+				_ = root.Remove(name)
+				return release()
+			}}, nil
+		}
+		runtime.Gosched()
 	}
+	return nil, &fs.PathError{Op: lockOp, Path: name, Err: fs.ErrExist}
+}
+
+// lockOpenedFile consumes file. On success, release owns the handle.
+func lockOpenedFile(root *os.Root, name string, file *os.File) (release func() error, retry bool, err error) {
+	info, err := file.Stat()
 	if err != nil {
-		return nil, &fs.PathError{Op: "lock", Path: name, Err: errors.Join(err, file.Close())}
+		return nil, false, errors.Join(err, file.Close())
 	}
-	return &fileLock{release: func() error {
-		return errors.Join(releaseLock(file), file.Close())
-	}}, nil
+	if !info.Mode().IsRegular() {
+		return nil, false, errors.Join(fs.ErrInvalid, file.Close())
+	}
+
+	release, err = acquireOSLock(file, info)
+	if err != nil {
+		return nil, false, err
+	}
+	current, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, true, release()
+	case err != nil:
+		return nil, false, errors.Join(err, release())
+	case !os.SameFile(info, current):
+		return nil, true, release()
+	default:
+		return release, false, nil
+	}
 }

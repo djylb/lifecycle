@@ -165,11 +165,13 @@ func (f *OSFS) Glob(pattern string) ([]string, error) {
 	return glob(f.root.FS(), pattern)
 }
 
-// Lock acquires a nonblocking, exclusive operating-system lock. The file
-// remains after release. Reserve the file for locking, including any aliases.
+// Lock acquires a nonblocking, exclusive operating-system lock. The lock file
+// is intended to exist only while held. Release removes it before unlocking
+// when possible. A file left behind is reused by the next acquisition.
+// Use a dedicated path and leave it in place while the lock is held.
 // Platforms without a supported lock return errors.ErrUnsupported.
 func (f *OSFS) Lock(name string) (io.Closer, error) {
-	if err := f.checkWrite("lock", name); err != nil {
+	if err := f.checkWrite(lockOp, name); err != nil {
 		return nil, err
 	}
 	return lockOS(f.root, name)

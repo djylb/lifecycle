@@ -19,43 +19,40 @@ func TestRecordLock(t *testing.T) {
 	mustLockTest(t, err)
 	t.Cleanup(func() { mustLockTest(t, root.Close()) })
 
-	// Open both descriptors before acquiring to exercise the race after Stat.
-	first, err := root.OpenFile("lock", os.O_CREATE|os.O_RDWR, 0o600)
+	// Open the contender before acquisition to exercise the post-open race.
+	second, err := root.OpenFile("lock", os.O_CREATE|os.O_RDWR, 0o600)
 	mustLockTest(t, err)
-	second, err := root.OpenFile("lock", os.O_RDWR, 0)
-	if err != nil {
-		mustLockTest(t, errors.Join(err, first.Close()))
-	}
+	defer func() { _ = second.Close() }()
 
-	lock, err := lockRecordFile(first)
-	if err != nil {
-		mustLockTest(t, errors.Join(err, second.Close()))
-	}
+	lock, err := lockOS(root, "lock")
+	mustLockTest(t, err)
 	defer func() { _ = lock.Close() }()
 
 	mustLockTest(t, os.Link(filepath.Join(dir, "lock"), filepath.Join(dir, "alias")))
 	other, err := os.OpenRoot(dir)
 	mustLockTest(t, err)
 	t.Cleanup(func() { mustLockTest(t, other.Close()) })
-	if next, lockErr := lockRecord(other, "alias"); !errors.Is(lockErr, fs.ErrExist) {
+	if next, lockErr := lockOS(other, "alias"); !errors.Is(lockErr, fs.ErrExist) {
 		if next != nil {
 			mustLockTest(t, next.Close())
 		}
 		t.Fatalf("lock via alias = %v, want fs.ErrExist", lockErr)
 	}
-	if next, lockErr := lockRecordFile(second); !errors.Is(lockErr, fs.ErrExist) {
+	if next, retry, lockErr := lockOpenedFile(root, "lock", second); retry || !errors.Is(lockErr, fs.ErrExist) {
 		if next != nil {
-			mustLockTest(t, next.Close())
+			mustLockTest(t, next())
 		}
 		t.Fatalf("lock via racing descriptor = %v, want fs.ErrExist", lockErr)
 	}
 
 	probeRecordLock(t, dir, "held")
 	mustLockTest(t, lock.Close())
+	assertLockAbsent(t, root, "lock")
 	probeRecordLock(t, dir, "released")
-	next, err := lockRecord(other, "alias")
+	next, err := lockOS(other, "alias")
 	mustLockTest(t, err)
 	mustLockTest(t, next.Close())
+	assertLockAbsent(t, root, "alias")
 }
 
 func probeRecordLock(t *testing.T, dir, state string) {
@@ -77,7 +74,7 @@ func TestRecordLockProbe(t *testing.T) {
 	root, err := os.OpenRoot(dir)
 	mustLockTest(t, err)
 	t.Cleanup(func() { mustLockTest(t, root.Close()) })
-	lock, err := lockRecord(root, "lock")
+	lock, err := lockOS(root, "lock")
 	if lock != nil {
 		mustLockTest(t, lock.Close())
 	}

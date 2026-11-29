@@ -10,5 +10,5 @@ import (
 )
 
 func lockOS(_ *os.Root, name string) (io.Closer, error) {
-	return nil, &fs.PathError{Op: "lock", Path: name, Err: errors.ErrUnsupported}
+	return nil, &fs.PathError{Op: lockOp, Path: name, Err: errors.ErrUnsupported}
 }

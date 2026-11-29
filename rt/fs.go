@@ -50,10 +50,13 @@ type FS interface {
 	SyncDir(name string) error
 	Glob(pattern string) ([]string, error)
 	// Lock reserves a name exclusively until the returned closer is closed.
-	// Contention yields fs.ErrExist. The lock file may persist after release.
-	// Reserve the name for locking and keep the file in place.
+	// Contention yields fs.ErrExist. The lock file is intended to exist only
+	// while the lock is held. Release attempts removal before unlocking and
+	// ignores removal errors. Reserve the path exclusively for locking.
 	Lock(name string) (io.Closer, error)
 }
+
+const lockOp = "lock"
 
 func checkName(op, name string) error {
 	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\:\x00") {
