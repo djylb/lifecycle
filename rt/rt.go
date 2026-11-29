@@ -40,32 +40,9 @@ type Net interface {
 	Resolve(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
-// TransportPacketBinder optionally binds an existing packet socket to an
-// interface selected for peer.
-type TransportPacketBinder interface {
-	BindTransportPacket(c net.PacketConn, peer netip.AddrPort) error
-}
-
-// DialerVia optionally dials through a named egress and enumerates available egresses.
-type DialerVia interface {
-	DialVia(ctx context.Context, network, iface, addr string) (net.Conn, error)
-	Egresses() []string
-}
-
 // DialerFrom optionally dials from a specified local address.
 type DialerFrom interface {
 	DialFrom(ctx context.Context, network string, local netip.Addr, addr string) (net.Conn, error)
-}
-
-// NetMetered optionally reports whether the current network is metered.
-type NetMetered interface {
-	Metered() bool
-}
-
-// NetIdentifier optionally identifies the current network. An empty identifier
-// means the network is unknown.
-type NetIdentifier interface {
-	NetID() string
 }
 
 // ErrAddrInUse reports that a socket address is already occupied. Net

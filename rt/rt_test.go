@@ -1,8 +1,11 @@
 package rt_test
 
 import (
+	"context"
 	"errors"
 	"math"
+	"net"
+	"net/netip"
 	"runtime"
 	"strings"
 	"testing"
@@ -47,5 +50,39 @@ func TestAddrInUse(t *testing.T) {
 			check(t, second.Close())
 		}
 		t.Fatalf("duplicate listen = %v", err)
+	}
+}
+
+type sourceNet struct {
+	rt.NetFuncs
+	dialFrom func(context.Context, string, netip.Addr, string) (net.Conn, error)
+}
+
+func (n sourceNet) DialFrom(ctx context.Context, network string, local netip.Addr, addr string) (net.Conn, error) {
+	return n.dialFrom(ctx, network, local, addr)
+}
+
+func TestDialerFrom(t *testing.T) {
+	ctx := t.Context()
+	local := netip.IPv4Unspecified().Next()
+	const network, remote = "tcp", ":443"
+	conn, peer := net.Pipe()
+	defer func() { check(t, conn.Close()) }()
+	defer func() { check(t, peer.Close()) }()
+	env := rt.Env{Net: sourceNet{
+		dialFrom: func(gotCtx context.Context, gotNetwork string, gotLocal netip.Addr, gotRemote string) (net.Conn, error) {
+			if gotCtx != ctx || gotNetwork != network || gotLocal != local || gotRemote != remote {
+				t.Fatalf("DialFrom arguments = (%v, %q, %v, %q)", gotCtx, gotNetwork, gotLocal, gotRemote)
+			}
+			return conn, nil
+		},
+	}}
+	dialer, ok := env.Net.(rt.DialerFrom)
+	if !ok {
+		t.Fatal("Net does not expose DialerFrom")
+	}
+	got, err := dialer.DialFrom(ctx, network, local, remote)
+	if err != nil || got != conn {
+		t.Fatalf("DialFrom = %v, %v, want %v, nil", got, err, conn)
 	}
 }
