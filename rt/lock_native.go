@@ -10,10 +10,16 @@ import (
 	"runtime"
 )
 
+var errLockPathChanged = errors.New("lock path changed during acquisition")
+
 func lockOS(root *os.Root, name string) (io.Closer, error) {
 	const attempts = 16
 	for range attempts {
 		file, err := openLockFile(root, name)
+		if errors.Is(err, errLockPathChanged) {
+			runtime.Gosched()
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -24,7 +30,9 @@ func lockOS(root *os.Root, name string) (io.Closer, error) {
 		if !retry {
 			return &fileLock{release: func() error {
 				// Unlink while the old file is still locked. A contender
-				// that opened it earlier must verify its identity.
+				// that opened it earlier must verify its identity. On
+				// Windows, Root.Remove prefers POSIX deletion and falls
+				// back to ordinary deletion on unsupported filesystems.
 				_ = root.Remove(name)
 				return release()
 			}}, nil
@@ -48,9 +56,9 @@ func lockOpenedFile(root *os.Root, name string, file *os.File) (release func() e
 	if err != nil {
 		return nil, false, err
 	}
-	current, err := root.Lstat(name)
+	current, err := lockPathInfo(root, name)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, errLockPathChanged):
 		return nil, true, release()
 	case err != nil:
 		return nil, false, errors.Join(err, release())

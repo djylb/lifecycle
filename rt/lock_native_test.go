@@ -21,6 +21,13 @@ func TestLockOpenedStaleFile(t *testing.T) {
 		// Model the old holder having unlinked the file before this
 		// descriptor obtains its lock.
 		checkNativeLock(t, root.Remove("lock"))
+		if _, statErr := lockPathInfo(root, "lock"); errors.Is(statErr, errLockPathChanged) {
+			// Ordinary Windows deletion keeps the name pending until
+			// the last open handle closes.
+			checkNativeLock(t, stale.Close())
+			assertLockAbsent(t, root, "lock")
+			continue
+		}
 		assertLockAbsent(t, root, "lock")
 		if replace {
 			next, nextErr := lockOS(root, "lock")
