@@ -3,6 +3,7 @@ package rt
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path"
@@ -61,9 +62,14 @@ func checkName(op, name string) error {
 	return nil
 }
 
+// ErrNotDurable indicates that a replacement took effect but syncing its
+// parent directory failed.
+var ErrNotDurable = errors.New("replacement is not durable")
+
 // Publish streams data from r into a temporary file beside name. It syncs and
 // closes the temporary file, replaces name, then syncs its parent directory.
-// A directory sync error is returned after the replacement has taken effect.
+// If directory sync fails, the returned error wraps ErrNotDurable and the
+// sync error.
 func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
 	if err = checkName("publish", name); err != nil {
 		return err
@@ -93,7 +99,10 @@ func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
 		return err
 	}
 	pending = false
-	return fsys.SyncDir(dir)
+	if err = fsys.SyncDir(dir); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	return nil
 }
 
 func createTemp(fsys FS, dir, name string, perm fs.FileMode) (string, WriteFileHandle, error) {

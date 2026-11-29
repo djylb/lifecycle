@@ -274,7 +274,9 @@ Apache License 2.0
 
 Create a [backoff](backoff/) per retry loop. Call `Next` when scheduling a
 retry and `Reset` when restarting the sequence. Pass a random source to
-enable jitter.
+enable jitter. Use `Config.Delay` for a specific one-based attempt. The
+default jitter is symmetric. Set `Below: true` with `Jitter: 1` for full
+jitter, or with `Jitter: 0.5` to sample from the upper half of the delay.
 
 Use [rt](rt/) to inject a clock, randomness, networking, rooted file access,
 and logging. `NewOSEnv` opens real services. `NewMemoryEnv` supplies a
@@ -283,5 +285,10 @@ controllable clock, seeded randomness, and an in-memory filesystem. Assign
 
 File paths are relative to the filesystem root and use slash separators.
 Use `rt.Publish` to stream contents into a file and publish them by atomic
-replacement. A directory sync error can be returned after the replacement
-is visible.
+replacement. Check for `rt.ErrNotDurable` with `errors.Is` when a replacement
+is visible but its directory sync failed. Use `MkdirAll` to create parent
+directories before publishing and `rt.OpenOSFSReadOnly` for read-only access.
+
+Call `MemoryFS.Crash` to test recovery. Directory sync persists immediate
+entries, and file sync persists contents. Sync a new directory's parent to
+persist its name.

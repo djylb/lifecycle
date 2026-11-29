@@ -6,28 +6,40 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"runtime"
 )
 
 // OSFS implements FS using an open directory root. OpenOSFS constructs a
 // usable instance. The caller must Close it after all operations are done.
 type OSFS struct {
-	root *os.Root
-	dir  string
+	root     *os.Root
+	readOnly bool
 }
 
 // OpenOSFS opens dir as the root of a filesystem.
 func OpenOSFS(dir string) (*OSFS, error) {
+	return openOSFS(dir, false)
+}
+
+// OpenOSFSReadOnly opens dir as the root of a read-only filesystem.
+// Mutating operations, locking and SyncDir return fs.ErrPermission.
+func OpenOSFSReadOnly(dir string) (*OSFS, error) {
+	return openOSFS(dir, true)
+}
+
+func openOSFS(dir string, readOnly bool) (*OSFS, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, errors.Join(err, root.Close())
+	return &OSFS{root: root, readOnly: readOnly}, nil
+}
+
+func (f *OSFS) checkWrite(op, name string) error {
+	if f.readOnly {
+		return &fs.PathError{Op: op, Path: name, Err: fs.ErrPermission}
 	}
-	return &OSFS{root: root, dir: abs}, nil
+	return checkName(op, name)
 }
 
 // Close releases the root directory handle.
@@ -38,6 +50,8 @@ func (f *OSFS) Open(name string) (ReadFileHandle, error) {
 	if err := checkName("open", name); err != nil {
 		return nil, err
 	}
+	// On Windows os.Root opens with FILE_SHARE_DELETE, so readers can
+	// keep their handles across a replacement.
 	file, err := f.root.Open(name)
 	if err != nil {
 		return nil, err
@@ -48,7 +62,7 @@ func (f *OSFS) Open(name string) (ReadFileHandle, error) {
 // Create opens a new file exclusively.
 func (f *OSFS) Create(name string, perm fs.FileMode) (WriteFileHandle, error) {
 	const op = "create"
-	if err := checkName(op, name); err != nil {
+	if err := f.checkWrite(op, name); err != nil {
 		return nil, err
 	}
 	file, err := f.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
@@ -73,7 +87,7 @@ func (f *OSFS) Stat(name string) (fs.FileInfo, error) {
 
 // Rename moves an entry within the root.
 func (f *OSFS) Rename(oldname, newname string) error {
-	if err := checkName("rename", oldname); err != nil {
+	if err := f.checkWrite("rename", oldname); err != nil {
 		return err
 	}
 	if err := checkName("rename", newname); err != nil {
@@ -83,9 +97,11 @@ func (f *OSFS) Rename(oldname, newname string) error {
 }
 
 // Replace atomically moves a file within the root, replacing any
-// destination. On Windows the move is written through to disk before it
-// returns, since directories there cannot be synced separately.
+// destination.
 func (f *OSFS) Replace(oldname, newname string) error {
+	if f.readOnly {
+		return &fs.PathError{Op: opReplace, Path: oldname, Err: fs.ErrPermission}
+	}
 	if err := checkReplace(oldname, newname); err != nil {
 		return err
 	}
@@ -102,7 +118,7 @@ func (f *OSFS) Replace(oldname, newname string) error {
 
 // Remove removes a file or empty directory.
 func (f *OSFS) Remove(name string) error {
-	if err := checkName("remove", name); err != nil {
+	if err := f.checkWrite("remove", name); err != nil {
 		return err
 	}
 	return f.root.Remove(name)
@@ -118,14 +134,16 @@ func (f *OSFS) ReadFile(name string) ([]byte, error) {
 
 // WriteFile atomically publishes data using Publish.
 func (f *OSFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
+	if err := f.checkWrite("write", name); err != nil {
+		return err
+	}
 	return Publish(f, name, bytes.NewReader(data), perm)
 }
 
 // SyncDir syncs a directory. On Windows it only validates the directory:
-// Windows has no directory flush, and Replace already writes its move
-// through to disk.
+// Windows does not expose directory sync through os.File.Sync.
 func (f *OSFS) SyncDir(name string) error {
-	if err := checkName("sync", name); err != nil {
+	if err := f.checkWrite("sync", name); err != nil {
 		return err
 	}
 	dir, err := f.root.Open(name)
@@ -151,7 +169,7 @@ func (f *OSFS) Glob(pattern string) ([]string, error) {
 // remains after release. Platforms without a supported lock return
 // errors.ErrUnsupported.
 func (f *OSFS) Lock(name string) (io.Closer, error) {
-	if err := checkName("lock", name); err != nil {
+	if err := f.checkWrite("lock", name); err != nil {
 		return nil, err
 	}
 	return lockOS(f.root, name)
@@ -159,7 +177,7 @@ func (f *OSFS) Lock(name string) (io.Closer, error) {
 
 // MkdirAll creates a directory and any missing parents within the root.
 func (f *OSFS) MkdirAll(name string, perm fs.FileMode) error {
-	if err := checkName("mkdir", name); err != nil {
+	if err := f.checkWrite("mkdir", name); err != nil {
 		return err
 	}
 	return f.root.MkdirAll(name, perm)

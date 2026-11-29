@@ -19,14 +19,18 @@ import (
 // an empty root directory. It is safe for concurrent use and must not be
 // copied after first use. Names are case-sensitive and times are always zero.
 type MemoryFS struct {
-	entries map[string]*memoryEntry
-	mu      sync.RWMutex
+	entries     map[string]*memoryEntry
+	rootEntries map[string]*memoryEntry
+	generation  uint64
+	mu          sync.RWMutex
 }
 
 type memoryEntry struct {
-	data   []byte
-	mode   fs.FileMode
-	locked bool
+	children map[string]*memoryEntry
+	data     []byte
+	synced   []byte
+	mode     fs.FileMode
+	locked   bool
 }
 
 var (
@@ -86,7 +90,7 @@ func (f *MemoryFS) open(name string) (*memoryFile, error) {
 	if entry == nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
-	return &memoryFile{fsys: f, entry: entry, name: name}, nil
+	return &memoryFile{fsys: f, entry: entry, name: name, generation: f.generation}, nil
 }
 
 // Create opens a new file exclusively.
@@ -105,7 +109,7 @@ func (f *MemoryFS) Create(name string, perm fs.FileMode) (WriteFileHandle, error
 	}
 	entry := &memoryEntry{mode: perm.Perm()}
 	f.put(name, entry)
-	return &memoryFile{fsys: f, entry: entry, name: name, writable: true}, nil
+	return &memoryFile{fsys: f, entry: entry, name: name, generation: f.generation, writable: true}, nil
 }
 
 // Stat describes an entry.
@@ -233,17 +237,58 @@ func (f *MemoryFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
 	return Publish(f, name, bytes.NewReader(data), perm)
 }
 
-// SyncDir checks that name is a directory.
+// SyncDir persists the directory's immediate entries. File contents are
+// persisted separately by syncing the file.
 func (f *MemoryFS) SyncDir(name string) error {
 	if err := checkName("sync", name); err != nil {
 		return err
 	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err := f.directory(name); err != nil {
 		return &fs.PathError{Op: "sync", Path: name, Err: err}
 	}
+	children := make(map[string]*memoryEntry)
+	for candidate, entry := range f.entries {
+		if path.Dir(candidate) == name {
+			children[path.Base(candidate)] = entry
+		}
+	}
+	if name == "." {
+		f.rootEntries = children
+	} else {
+		f.entries[name].children = children
+	}
 	return nil
+}
+
+// Crash restores the last synced entries of directories reachable from the
+// root and the last synced contents of their files. Open handles are
+// invalidated and locks are released.
+func (f *MemoryFS) Crash() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.generation++
+	clear(f.entries)
+	f.restore(".", f.rootEntries, make(map[*memoryEntry]bool))
+}
+
+func (f *MemoryFS) restore(dir string, children map[string]*memoryEntry, ancestors map[*memoryEntry]bool) {
+	for base, entry := range children {
+		// Independently syncing directories during moves can persist a cycle.
+		if ancestors[entry] {
+			continue
+		}
+		name := path.Join(dir, base)
+		f.put(name, entry)
+		entry.data = slices.Clip(entry.synced)
+		entry.locked = false
+		if len(entry.children) != 0 {
+			ancestors[entry] = true
+			f.restore(name, entry.children, ancestors)
+			delete(ancestors, entry)
+		}
+	}
 }
 
 // Glob returns sorted slash-separated names matching a path.Match pattern.
@@ -274,9 +319,12 @@ func (f *MemoryFS) Lock(name string) (io.Closer, error) {
 		return nil, &fs.PathError{Op: op, Path: name, Err: fs.ErrExist}
 	}
 	entry.locked = true
+	generation := f.generation
 	return &fileLock{release: func() error {
 		f.mu.Lock()
-		entry.locked = false
+		if generation == f.generation {
+			entry.locked = false
+		}
 		f.mu.Unlock()
 		return nil
 	}}, nil
@@ -350,20 +398,21 @@ func (i memoryInfo) IsDir() bool       { return i.mode.IsDir() }
 func (memoryInfo) Sys() any            { return nil }
 
 type memoryFile struct {
-	fsys     *MemoryFS
-	entry    *memoryEntry
-	name     string
-	offset   int64
-	writable bool
-	closed   bool
+	fsys       *MemoryFS
+	entry      *memoryEntry
+	name       string
+	offset     int64
+	generation uint64
+	writable   bool
+	closed     bool
 }
 
 func (f *memoryFile) Read(p []byte) (int, error) {
+	f.fsys.mu.RLock()
+	defer f.fsys.mu.RUnlock()
 	if err := f.check("read"); err != nil {
 		return 0, err
 	}
-	f.fsys.mu.RLock()
-	defer f.fsys.mu.RUnlock()
 	if f.offset >= int64(len(f.entry.data)) {
 		return 0, io.EOF
 	}
@@ -373,24 +422,24 @@ func (f *memoryFile) Read(p []byte) (int, error) {
 }
 
 func (f *memoryFile) Write(p []byte) (int, error) {
+	f.fsys.mu.Lock()
+	defer f.fsys.mu.Unlock()
 	if err := f.check("write"); err != nil {
 		return 0, err
 	}
 	if !f.writable {
 		return 0, &fs.PathError{Op: "write", Path: f.name, Err: fs.ErrPermission}
 	}
-	f.fsys.mu.Lock()
-	defer f.fsys.mu.Unlock()
 	f.entry.data = append(f.entry.data, p...)
 	return len(p), nil
 }
 
 func (f *memoryFile) Seek(offset int64, whence int) (int64, error) {
+	f.fsys.mu.RLock()
+	defer f.fsys.mu.RUnlock()
 	if err := f.check("seek"); err != nil {
 		return 0, err
 	}
-	f.fsys.mu.RLock()
-	defer f.fsys.mu.RUnlock()
 	r := bytes.NewReader(f.entry.data)
 	_, _ = r.Seek(f.offset, io.SeekStart)
 	next, err := r.Seek(offset, whence)
@@ -401,17 +450,17 @@ func (f *memoryFile) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (f *memoryFile) Stat() (fs.FileInfo, error) {
-	if f.closed {
-		return nil, &fs.PathError{Op: "stat", Path: f.name, Err: fs.ErrClosed}
-	}
 	f.fsys.mu.RLock()
 	defer f.fsys.mu.RUnlock()
+	if f.closed || f.generation != f.fsys.generation {
+		return nil, &fs.PathError{Op: "stat", Path: f.name, Err: fs.ErrClosed}
+	}
 	return f.entry.info(f.name), nil
 }
 
 func (f *memoryFile) check(op string) error {
 	switch {
-	case f.closed:
+	case f.closed || f.generation != f.fsys.generation:
 		return &fs.PathError{Op: op, Path: f.name, Err: fs.ErrClosed}
 	case f.entry.mode.IsDir():
 		return &fs.PathError{Op: op, Path: f.name, Err: errIsDir}
@@ -419,7 +468,16 @@ func (f *memoryFile) check(op string) error {
 	return nil
 }
 
-func (f *memoryFile) Sync() error { return f.check("sync") }
+func (f *memoryFile) Sync() error {
+	f.fsys.mu.Lock()
+	defer f.fsys.mu.Unlock()
+	if err := f.check("sync"); err != nil {
+		return err
+	}
+	// Writes only append, so this prefix stays immutable.
+	f.entry.synced = f.entry.data
+	return nil
+}
 
 func (f *memoryFile) Close() error {
 	if f.closed {

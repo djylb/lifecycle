@@ -224,12 +224,107 @@ func TestPublishOrder(t *testing.T) {
 			if !slices.Equal(steps, tt.steps) {
 				t.Fatalf("steps = %v, want %v", steps, tt.steps)
 			}
+			if errors.Is(err, rt.ErrNotDurable) != (tt.failAt == stepSyncDir) {
+				t.Fatalf("Publish durability error = %v", err)
+			}
 			assertFile(t, f, "target", tt.want)
 			matches, err := f.Glob("*")
 			check(t, err)
 			if !slices.Equal(matches, []string{"target"}) {
 				t.Fatalf("temporary file leaked: %v", matches)
 			}
+			f.Crash()
+			if tt.failAt != "" {
+				assertFile(t, f, "target", oldData)
+			} else {
+				assertFile(t, f, "target", tt.want)
+			}
 		})
+	}
+}
+
+func TestOSFSReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	writable, err := rt.OpenOSFS(dir)
+	check(t, err)
+	t.Cleanup(func() { check(t, writable.Close()) })
+	if writeErr := writable.WriteFile("missing/file", nil, 0o600); !errors.Is(writeErr, fs.ErrNotExist) {
+		t.Fatalf("WriteFile without parent = %v", writeErr)
+	}
+	check(t, writable.WriteFile("target", []byte(oldData), 0o600))
+
+	f, err := rt.OpenOSFSReadOnly(dir)
+	check(t, err)
+	t.Cleanup(func() { check(t, f.Close()) })
+	assertFile(t, f, "target", oldData)
+	file, err := f.Open("target")
+	check(t, err)
+	check(t, file.Close())
+	_, err = f.Stat("target")
+	check(t, err)
+	_, err = f.Glob("*")
+	check(t, err)
+
+	_, createErr := f.Create("source", 0o600)
+	_, lockErr := f.Lock("lock")
+	for _, err := range []error{
+		createErr, lockErr, f.Rename("target", "source"), f.Replace("target", "source"),
+		f.Remove("target"), f.WriteFile("target", nil, 0o600), f.SyncDir("."),
+		f.MkdirAll("dir", 0o700), rt.Publish(f, "target", strings.NewReader("new"), 0o600),
+	} {
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("write operation on read-only FS = %v", err)
+		}
+	}
+	assertFile(t, f, "target", oldData)
+}
+
+func TestMemoryFSCrash(t *testing.T) {
+	f := &rt.MemoryFS{}
+	check(t, f.MkdirAll("dir", 0o700))
+	check(t, f.SyncDir("."))
+	w, err := f.Create("dir/file", 0o600)
+	check(t, err)
+	_, err = io.WriteString(w, oldData)
+	check(t, err)
+	check(t, w.Sync())
+	_, err = io.WriteString(w, " unsynced")
+	check(t, err)
+	empty, err := f.Create("dir/empty", 0o600)
+	check(t, err)
+	_, err = io.WriteString(empty, "unsynced")
+	check(t, err)
+	check(t, empty.Close())
+	check(t, f.SyncDir("dir"))
+	check(t, f.Rename("dir", "moved"))
+	check(t, f.MkdirAll("lost", 0o700))
+	check(t, f.WriteFile("lost/file", []byte("unreachable"), 0o600))
+	f.Crash()
+
+	assertFile(t, f, "dir/file", oldData)
+	assertFile(t, f, "dir/empty", "")
+	for _, name := range []string{"moved", "lost"} {
+		if _, statErr := f.Stat(name); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("Stat(%q) after crash = %v", name, statErr)
+		}
+	}
+	if _, writeErr := io.WriteString(w, "stale"); !errors.Is(writeErr, fs.ErrClosed) {
+		t.Fatalf("stale handle Write = %v", writeErr)
+	}
+	check(t, w.Close())
+
+	check(t, f.Rename("dir", "moved"))
+	check(t, f.SyncDir("."))
+	lock, err := f.Lock("moved/lock")
+	check(t, err)
+	check(t, f.SyncDir("moved"))
+	f.Crash()
+	assertFile(t, f, "moved/file", oldData)
+	nextLock, err := f.Lock("moved/lock")
+	check(t, err)
+	defer func() { check(t, nextLock.Close()) }()
+	check(t, lock.Close())
+	if _, err := f.Lock("moved/lock"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("stale closer released current lock: %v", err)
 	}
 }
