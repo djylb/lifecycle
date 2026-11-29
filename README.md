@@ -4,7 +4,7 @@ Structured concurrency and resource lifetimes for Go: a tree of scopes that
 own goroutines, `io.Closer`s and child scopes, a bounded queue whose
 behaviour when full is chosen up front, and newest-value-wins mailboxes.
 
-- Standard library only, tests included.
+- The root package and the retry package use only the standard library.
 - Every goroutine started with `Go` is joined; panics become errors with
   the task name and stack.
 - `Enter` joins work in a caller-managed goroutine, such as a callback.
@@ -269,3 +269,19 @@ tree, and `Leaks` exposes the stack-dump based check itself.
 ## License
 
 Apache License 2.0
+
+## Retry delays and runtime services
+
+Create a [backoff](backoff/) per retry loop. Call `Next` when scheduling a
+retry and `Reset` when restarting the sequence. Pass a random source to
+enable jitter.
+
+Use [rt](rt/) to inject a clock, randomness, networking, rooted file access,
+and logging. `NewOSEnv` opens real services. `NewMemoryEnv` supplies a
+controllable clock, seeded randomness, and an in-memory filesystem. Assign
+`NetFuncs` to script the network operations used by a test.
+
+File paths are relative to the filesystem root and use slash separators.
+Use `rt.Publish` to stream contents into a file and publish them by atomic
+replacement. A directory sync error can be returned after the replacement
+is visible.

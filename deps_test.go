@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// TestStandardLibraryOnly checks that every package, tests included,
-// depends on the standard library and this module alone.
-func TestStandardLibraryOnly(t *testing.T) {
+// TestAllowedDependencies checks that every package, tests included,
+// depends only on the standard library, this module and its approved clock module.
+func TestAllowedDependencies(t *testing.T) {
 	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
 		t.Skip("cannot run the go command")
 	}
@@ -28,8 +28,8 @@ func TestStandardLibraryOnly(t *testing.T) {
 	}
 	for line := range strings.Lines(string(out)) {
 		path := strings.TrimSpace(line)
-		if path != "" && path != module {
-			t.Errorf("dependency outside the standard library: %s", path)
+		if path != "" && path != module && path != "github.com/djylb/timeshim" {
+			t.Errorf("unexpected dependency: %s", path)
 		}
 	}
 }
