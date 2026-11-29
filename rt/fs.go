@@ -82,7 +82,11 @@ func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
 			err = errors.Join(err, fsys.Remove(temp))
 		}
 	}()
-	if err = writeAndSync(file, r); err != nil {
+	_, err = io.Copy(file, r)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
 	if err = fsys.Replace(temp, name); err != nil {
@@ -90,14 +94,6 @@ func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
 	}
 	pending = false
 	return fsys.SyncDir(dir)
-}
-
-func writeAndSync(file WriteFileHandle, r io.Reader) (err error) {
-	defer func() { err = errors.Join(err, file.Close()) }()
-	if _, err = io.Copy(file, r); err != nil {
-		return err
-	}
-	return file.Sync()
 }
 
 func createTemp(fsys FS, dir, name string, perm fs.FileMode) (string, WriteFileHandle, error) {

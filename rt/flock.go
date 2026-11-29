@@ -18,7 +18,7 @@ func acquireLock(file *os.File) error {
 }
 
 // Closing the descriptor releases the lock.
-func releaseLock(*os.File) error { return nil }
+func releaseLock(_ *os.File) error { return nil }
 
 func flock(file *os.File, how int) error {
 	raw, err := file.SyscallConn()
