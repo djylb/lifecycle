@@ -166,8 +166,8 @@ func (f *OSFS) Glob(pattern string) ([]string, error) {
 }
 
 // Lock acquires a nonblocking, exclusive operating-system lock. The file
-// remains after release. Platforms without a supported lock return
-// errors.ErrUnsupported.
+// remains after release. Reserve the file for locking, including any aliases.
+// Platforms without a supported lock return errors.ErrUnsupported.
 func (f *OSFS) Lock(name string) (io.Closer, error) {
 	if err := f.checkWrite("lock", name); err != nil {
 		return nil, err
