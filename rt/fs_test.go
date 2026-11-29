@@ -402,6 +402,10 @@ func TestLockOutlivesFilesystem(t *testing.T) {
 	fsys, err := rt.OpenOSFS(dir)
 	check(t, err)
 	lock, err := fsys.Lock("sub/lock")
+	if errors.Is(err, errors.ErrUnsupported) {
+		check(t, fsys.Close())
+		t.Skip("no OS file locks on this platform")
+	}
 	check(t, err)
 	check(t, fsys.Close())
 	check(t, lock.Close())
