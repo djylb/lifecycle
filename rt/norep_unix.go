@@ -26,7 +26,8 @@ func (f *OSFS) renameNoReplace(oldname, newname string) error {
 }
 
 func (f *OSFS) renameExclusive(oldname, newname string) error {
-	if noReplaceTrap == 0 {
+	trap, ok := noReplaceSyscall()
+	if !ok {
 		return syscall.ENOSYS
 	}
 	fromDir, err := f.root.Open(path.Dir(oldname))
@@ -48,7 +49,7 @@ func (f *OSFS) renameExclusive(oldname, newname string) error {
 		return err
 	}
 	//nolint:gosec // G103: Both strings live across the system call.
-	_, _, errno := syscall.Syscall6(noReplaceTrap, fromDir.Fd(), uintptr(unsafe.Pointer(from)),
+	_, _, errno := syscall.Syscall6(trap, fromDir.Fd(), uintptr(unsafe.Pointer(from)),
 		toDir.Fd(), uintptr(unsafe.Pointer(to)), noReplaceFlag, 0)
 	runtime.KeepAlive(from)
 	runtime.KeepAlive(to)

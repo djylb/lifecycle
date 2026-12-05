@@ -3,11 +3,13 @@ package rt
 import "runtime"
 
 // renameat2(2) with RENAME_NOREPLACE; numbers follow the kernel syscall
-// tables. A zero trap selects the link fallback.
+// tables. An architecture without a known number selects the link fallback.
 const noReplaceFlag = 0x1
 
-//nolint:gochecknoglobals // The system call number depends on the architecture.
-var noReplaceTrap = renameat2Trap(runtime.GOARCH)
+func noReplaceSyscall() (uintptr, bool) {
+	trap := renameat2Trap(runtime.GOARCH)
+	return trap, trap != 0
+}
 
 func renameat2Trap(arch string) uintptr {
 	switch arch {
