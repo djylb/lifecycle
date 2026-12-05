@@ -31,22 +31,11 @@ func (f *OSFS) replace(oldname, newname string) error {
 	if !filepath.IsLocal(filepath.FromSlash(newname)) {
 		return &fs.PathError{Op: opReplace, Path: newname, Err: fs.ErrInvalid}
 	}
-	fromDir, err := f.root.Open(path.Dir(oldname))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = fromDir.Close() }()
-	toDir, err := f.root.Open(path.Dir(newname))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = toDir.Close() }()
-
-	from, err := renamePath(fromDir, oldname)
+	from, err := f.resolve(oldname)
 	if err != nil {
 		return &fs.PathError{Op: opReplace, Path: oldname, Err: err}
 	}
-	to, err := renamePath(toDir, newname)
+	to, err := f.resolve(newname)
 	if err != nil {
 		return &fs.PathError{Op: opReplace, Path: newname, Err: err}
 	}
@@ -54,6 +43,39 @@ func (f *OSFS) replace(oldname, newname string) error {
 		return &fs.PathError{Op: opReplace, Path: oldname, Err: err}
 	}
 	return nil
+}
+
+func (f *OSFS) renameNoReplace(oldname, newname string) error {
+	if !filepath.IsLocal(filepath.FromSlash(newname)) {
+		return fs.ErrInvalid
+	}
+	from, err := f.resolve(oldname)
+	if err != nil {
+		return err
+	}
+	to, err := f.resolve(newname)
+	if err != nil {
+		return err
+	}
+	// Without MOVEFILE_REPLACE_EXISTING the move fails on an existing
+	// destination, which errors.Is reports as fs.ErrExist.
+	//nolint:gosec // G103: Both UTF-16 strings live across the Win32 call.
+	ok, _, err := moveFileEx.Call(uintptr(unsafe.Pointer(&from[0])), uintptr(unsafe.Pointer(&to[0])), moveFileWriteThrough)
+	if ok == 0 {
+		return err
+	}
+	return nil
+}
+
+// resolve opens the parent of name within the root and returns the
+// extended-length path of name.
+func (f *OSFS) resolve(name string) ([]uint16, error) {
+	dir, err := f.root.Open(path.Dir(name))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	return renamePath(dir, name)
 }
 
 // renamePath gets the resolved parent with the extended-length prefix,

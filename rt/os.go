@@ -102,7 +102,7 @@ func (f *OSFS) Replace(oldname, newname string) error {
 	if f.readOnly {
 		return &fs.PathError{Op: opReplace, Path: oldname, Err: fs.ErrPermission}
 	}
-	if err := checkReplace(oldname, newname); err != nil {
+	if err := checkReplace(opReplace, oldname, newname); err != nil {
 		return err
 	}
 	// Some filesystems treat an aliased rename as a successful no-op.
@@ -114,6 +114,28 @@ func (f *OSFS) Replace(oldname, newname string) error {
 		return &fs.PathError{Op: opReplace, Path: oldname, Err: fs.ErrInvalid}
 	}
 	return f.replace(oldname, newname)
+}
+
+// RenameNoReplace atomically moves an entry within the root only if newname
+// does not exist. It uses renameat2 RENAME_NOREPLACE on Linux,
+// renameatx_np RENAME_EXCL on macOS and MoveFileEx without
+// MOVEFILE_REPLACE_EXISTING on Windows. Where the kernel or filesystem lacks
+// that primitive, a regular file is linked to newname and then oldname is
+// removed; if that removal fails, newname is already in place and oldname
+// remains as a second link. A filesystem without either primitive yields an
+// error wrapping errors.ErrUnsupported. The caller syncs the parent
+// directory for durability.
+func (f *OSFS) RenameNoReplace(oldname, newname string) error {
+	if f.readOnly {
+		return &fs.PathError{Op: opNoReplace, Path: oldname, Err: fs.ErrPermission}
+	}
+	if err := checkReplace(opNoReplace, oldname, newname); err != nil {
+		return err
+	}
+	if err := f.renameNoReplace(oldname, newname); err != nil {
+		return &fs.PathError{Op: opNoReplace, Path: oldname, Err: err}
+	}
+	return nil
 }
 
 // Remove removes a file or empty directory.

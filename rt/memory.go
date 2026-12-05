@@ -179,10 +179,27 @@ func (f *MemoryFS) rename(oldname, newname string) error {
 
 // Replace atomically moves a file, replacing any destination.
 func (f *MemoryFS) Replace(oldname, newname string) error {
-	if err := checkReplace(oldname, newname); err != nil {
+	if err := checkReplace(opReplace, oldname, newname); err != nil {
 		return err
 	}
 	return f.Rename(oldname, newname)
+}
+
+// RenameNoReplace atomically moves an entry only if newname does not exist.
+func (f *MemoryFS) RenameNoReplace(oldname, newname string) error {
+	if err := checkReplace(opNoReplace, oldname, newname); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	err := fs.ErrExist
+	if f.entry(newname) == nil {
+		err = f.rename(oldname, newname)
+	}
+	if err != nil {
+		return &fs.PathError{Op: opNoReplace, Path: oldname, Err: err}
+	}
+	return nil
 }
 
 // Remove removes a file or empty directory.

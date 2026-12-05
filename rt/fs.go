@@ -12,8 +12,11 @@ import (
 	"sync/atomic"
 )
 
-// opReplace is the PathError operation of Replace.
-const opReplace = "replace"
+// PathError operations of Replace and RenameNoReplace.
+const (
+	opReplace   = "replace"
+	opNoReplace = "renamenoreplace"
+)
 
 // ReadFileHandle is an open readable, seekable file.
 type ReadFileHandle interface {
@@ -43,6 +46,10 @@ type FS interface {
 	// Replace atomically moves a file to newname, which may already exist.
 	// On failure both entries are preserved. On success oldname is consumed.
 	Replace(oldname, newname string) error
+	// RenameNoReplace atomically moves an entry to newname only if newname
+	// does not exist; an existing entry yields fs.ErrExist and both entries
+	// are preserved. On success oldname is consumed.
+	RenameNoReplace(oldname, newname string) error
 	ReadFile(name string) ([]byte, error)
 	// WriteFile uses Publish to replace a file atomically.
 	WriteFile(name string, data []byte, perm fs.FileMode) error
@@ -65,7 +72,7 @@ func checkName(op, name string) error {
 	return nil
 }
 
-// ErrNotDurable indicates that a replacement took effect but syncing its
+// ErrNotDurable indicates that a publication took effect but syncing its
 // parent directory failed.
 var ErrNotDurable = errors.New("replacement is not durable")
 
@@ -73,7 +80,21 @@ var ErrNotDurable = errors.New("replacement is not durable")
 // closes the temporary file, replaces name, then syncs its parent directory.
 // If directory sync fails, the returned error wraps ErrNotDurable and the
 // sync error.
-func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
+func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) error {
+	return publish(fsys, name, r, perm, fsys.Replace)
+}
+
+// PublishNew is Publish for a name that must not exist yet: the file
+// appears complete or not at all, and an existing entry yields fs.ErrExist
+// and is left untouched. Concurrent PublishNew calls for one name have
+// exactly one winner. Where RenameNoReplace falls back to a hard link, a
+// failure to remove the temporary name is reported although name is already
+// published.
+func PublishNew(fsys FS, name string, r io.Reader, perm fs.FileMode) error {
+	return publish(fsys, name, r, perm, fsys.RenameNoReplace)
+}
+
+func publish(fsys FS, name string, r io.Reader, perm fs.FileMode, move func(oldname, newname string) error) (err error) {
 	if err = checkName("publish", name); err != nil {
 		return err
 	}
@@ -98,7 +119,7 @@ func Publish(fsys FS, name string, r io.Reader, perm fs.FileMode) (err error) {
 	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if err = fsys.Replace(temp, name); err != nil {
+	if err = move(temp, name); err != nil {
 		return err
 	}
 	pending = false
@@ -133,15 +154,15 @@ func (l *fileLock) Close() error {
 	return l.release()
 }
 
-func checkReplace(oldname, newname string) error {
-	if err := checkName("replace", oldname); err != nil {
+func checkReplace(op, oldname, newname string) error {
+	if err := checkName(op, oldname); err != nil {
 		return err
 	}
-	if err := checkName("replace", newname); err != nil {
+	if err := checkName(op, newname); err != nil {
 		return err
 	}
 	if oldname == newname || oldname == "." || newname == "." {
-		return &fs.PathError{Op: opReplace, Path: oldname, Err: fs.ErrInvalid}
+		return &fs.PathError{Op: op, Path: oldname, Err: fs.ErrInvalid}
 	}
 	return nil
 }

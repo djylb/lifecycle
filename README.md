@@ -286,7 +286,11 @@ controllable clock, seeded randomness, and an in-memory filesystem. Assign
 File paths are relative to the filesystem root and use slash separators.
 Use `rt.Publish` to stream contents into a file and publish them by atomic
 replacement. Check for `rt.ErrNotDurable` with `errors.Is` when a replacement
-is visible but its directory sync failed. Use `MkdirAll` to create parent
+is visible but its directory sync failed. Use `rt.PublishNew` when the name
+must not exist yet: an existing entry yields `fs.ErrExist` and is left
+untouched, and concurrent publishers have exactly one winner. It is built on
+`FS.RenameNoReplace`, which uses the kernel's exclusive rename and falls back
+to a hard link where that is unavailable. Use `MkdirAll` to create parent
 directories before publishing and `rt.OpenOSFSReadOnly` for read-only access.
 
 Use `FS.Lock` with a dedicated path and close the returned handle to release

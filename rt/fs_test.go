@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,7 @@ func TestFilesystems(t *testing.T) {
 
 func checkFS(t *testing.T, f testFS) {
 	t.Helper()
+	checkNoReplace(t, f)
 	check(t, f.MkdirAll("dir", 0o700))
 	check(t, f.WriteFile("dir/target", []byte(oldData), 0o600))
 	if file, err := f.Create("dir/target", 0o600); file != nil || !errors.Is(err, fs.ErrExist) {
@@ -119,6 +121,58 @@ func checkFS(t *testing.T, f testFS) {
 	}
 	check(t, next.Close())
 	checkLockAbsent(t, f, "dir/lock")
+}
+
+func checkNoReplace(t *testing.T, f testFS) {
+	t.Helper()
+	check(t, f.MkdirAll("nr", 0o700))
+	check(t, f.WriteFile("nr/target", []byte(oldData), 0o600))
+	check(t, f.WriteFile("nr/source", []byte("new"), 0o600))
+	if err := f.RenameNoReplace("nr/source", "nr/target"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("RenameNoReplace onto existing = %v", err)
+	}
+	assertFile(t, f, "nr/target", oldData)
+	assertFile(t, f, "nr/source", "new")
+	if err := f.RenameNoReplace("nr/missing", "nr/absent"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("RenameNoReplace with missing source = %v", err)
+	}
+	check(t, f.RenameNoReplace("nr/source", "nr/absent"))
+	assertFile(t, f, "nr/absent", "new")
+	if _, err := f.Stat("nr/source"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("RenameNoReplace kept source: %v", err)
+	}
+	if err := rt.PublishNew(f, "nr/target", strings.NewReader("lost"), 0o600); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("PublishNew onto existing = %v", err)
+	}
+	assertFile(t, f, "nr/target", oldData)
+
+	const writers = 8
+	var wg sync.WaitGroup
+	var won atomic.Int32
+	for i := range writers {
+		wg.Go(func() {
+			err := rt.PublishNew(f, "nr/race", strings.NewReader(strconv.Itoa(i)), 0o600)
+			switch {
+			case err == nil:
+				won.Add(1)
+			case !errors.Is(err, fs.ErrExist):
+				t.Errorf("PublishNew race = %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if won.Load() != 1 {
+		t.Fatalf("PublishNew winners = %d, want 1", won.Load())
+	}
+	matches, err := f.Glob("nr/*")
+	check(t, err)
+	if want := []string{"nr/absent", "nr/race", "nr/target"}; !slices.Equal(matches, want) {
+		t.Fatalf("Glob after PublishNew = %v, want %v", matches, want)
+	}
+	for _, name := range matches {
+		check(t, f.Remove(name))
+	}
+	check(t, f.Remove("nr"))
 }
 
 func checkLockAbsent(t *testing.T, f rt.FS, name string) {
@@ -335,7 +389,7 @@ func TestOSFSReadOnly(t *testing.T) {
 	_, createErr := f.Create("source", 0o600)
 	_, lockErr := f.Lock("lock")
 	for _, err := range []error{
-		createErr, lockErr, f.Rename("target", "source"), f.Replace("target", "source"),
+		createErr, lockErr, f.Rename("target", "source"), f.Replace("target", "source"), f.RenameNoReplace("target", "source"),
 		f.Remove("target"), f.WriteFile("target", nil, 0o600), f.SyncDir("."),
 		f.MkdirAll("dir", 0o700), rt.Publish(f, "target", strings.NewReader("new"), 0o600),
 	} {
