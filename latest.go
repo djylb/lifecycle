@@ -354,7 +354,10 @@ func (q *KeyedLatest[K, T]) Pop(ctx context.Context) (k K, v T, err error) {
 		return k, v, errZeroKeyedLatest
 	}
 	e, _, err := q.pop(ctx, true)
-	return e.key, e.v, err
+	if err != nil {
+		return k, v, err
+	}
+	return e.key, e.v, nil
 }
 
 // TryPop removes the oldest pending key and returns it with its newest
