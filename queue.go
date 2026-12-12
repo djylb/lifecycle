@@ -109,10 +109,8 @@ func NewQueue[T any](cfg QueueConfig[T]) (*Queue[T], error) {
 		return nil, errQueueOnDropUnused
 	}
 	q := new(Queue[T])
-	q.fifo.initRing(cfg.Capacity, cfg.Full, cfg.BlockTimeout)
-	if cfg.Full == Block {
-		q.fifo.space = make(signal, 1)
-	}
+	q.fifo.ring = make([]keyedEntry[struct{}, T], cfg.Capacity)
+	q.fifo.core.init(cfg.Capacity, cfg.Full, cfg.BlockTimeout, nil)
 	if cfg.OnDrop != nil {
 		q.fifo.onDrop = func(_ struct{}, v T) { cfg.OnDrop(v) }
 	}
@@ -125,7 +123,7 @@ func (q *Queue[T]) Push(ctx context.Context, v T) error {
 	if q.fifo.ring == nil {
 		return errZeroQueue
 	}
-	return q.fifo.set(ctx, struct{}{}, v)
+	return q.fifo.set(ctx, struct{}{}, v, 0)
 }
 
 // Pop returns the oldest item, ErrQueueClosed when closed and empty,

@@ -224,58 +224,6 @@ type KeyedLatestStats struct {
 	Cap         int    // capacity
 }
 
-// Waiting setters join the collecting round. A change releases that entire
-// round by passing one token between its members. A change during delivery
-// schedules the collecting round next, so new arrivals cannot steal tokens.
-type writerRounds struct {
-	rounds     [2]writerRound
-	collecting int
-	pending    bool
-}
-type writerRound struct {
-	signal signal
-	count  int
-}
-
-func (w *writerRounds) join() *writerRound {
-	r := &w.rounds[w.collecting]
-	r.count++
-	return r
-}
-
-func (w *writerRounds) notify() {
-	if w.rounds[w.collecting].count == 0 {
-		return
-	}
-	if w.rounds[1-w.collecting].count != 0 {
-		w.pending = true
-		return
-	}
-	w.pending = false
-	w.collecting = 1 - w.collecting
-	w.rounds[1-w.collecting].signal.notify()
-}
-
-func (w *writerRounds) leave(r *writerRound) {
-	r.count--
-	if r == &w.rounds[w.collecting] {
-		return
-	}
-	if r.count != 0 {
-		r.signal.notify()
-		return
-	}
-	// A cancelled waiter may have left the delivery token in the channel.
-	select {
-	case <-r.signal:
-	default:
-	}
-	if w.pending {
-		w.pending = false
-		w.notify()
-	}
-}
-
 type keyedEntry[K comparable, T any] struct {
 	key K
 	v   T
@@ -293,22 +241,9 @@ type keyedEntry[K comparable, T any] struct {
 // TakePending removes them as well. Close implements io.Closer, so a KeyedLatest
 // can be added to a [Scope].
 type KeyedLatest[K comparable, T any] struct {
-	mu            sync.Mutex
-	ring          []keyedEntry[K, T] // pending keys in FIFO order, from head
-	head, n       int
-	buckets, next []int // collision chains, ring positions plus one
-	seed          maphash.Seed
-	writers       writerRounds
-	ready         signal // a key is pending
-	space         signal // a slot is free, for Block
-	done          chan struct{}
-	onDrop        func(K, T)
-	timeout       time.Duration
-
-	pushed, overwritten, evicted, rejected, waited uint64
-
-	full   FullPolicy
-	closed bool
+	core   mailboxCore
+	ring   []keyedEntry[K, T]
+	onDrop func(K, T)
 }
 
 // NewKeyedLatest returns an empty KeyedLatest configured by cfg.
@@ -319,27 +254,9 @@ func NewKeyedLatest[K comparable, T any](cfg KeyedLatestConfig[K, T]) (*KeyedLat
 	if cfg.Full == DropOldest && cfg.OnDrop == nil {
 		return nil, errLatestOnDrop
 	}
-	q := &KeyedLatest[K, T]{
-		buckets: make([]int, cfg.Capacity),
-		next:    make([]int, cfg.Capacity),
-		seed:    maphash.MakeSeed(),
-		onDrop:  cfg.OnDrop,
-	}
-	q.initRing(cfg.Capacity, cfg.Full, cfg.BlockTimeout)
-	if cfg.Full == Block {
-		for i := range q.writers.rounds {
-			q.writers.rounds[i].signal = make(signal, 1)
-		}
-	}
+	q := &KeyedLatest[K, T]{ring: make([]keyedEntry[K, T], cfg.Capacity), onDrop: cfg.OnDrop}
+	q.core.init(cfg.Capacity, cfg.Full, cfg.BlockTimeout, reflect.TypeFor[K]())
 	return q, nil
-}
-
-func (q *KeyedLatest[K, T]) initRing(capacity int, full FullPolicy, timeout time.Duration) {
-	q.ring = make([]keyedEntry[K, T], capacity)
-	q.ready = make(signal, 1)
-	q.done = make(chan struct{})
-	q.full = full
-	q.timeout = timeout
 }
 
 // Set returns ErrInvalidKey if k cannot compare equal to itself, even after Close.
@@ -354,16 +271,16 @@ func (q *KeyedLatest[K, T]) Set(ctx context.Context, k K, v T) error {
 	if q.ring == nil {
 		return errZeroKeyedLatest
 	}
-	if !validKey(k) {
+	if (q.core.dynamicKeys && !comparableValue(reflect.ValueOf(&k).Elem())) || !equalValues(k, k) {
 		return ErrInvalidKey
 	}
-	return q.set(ctx, k, v)
+	return q.set(ctx, k, v, maphash.Comparable(q.core.seed, k))
 }
 
 func equalValues[T comparable](a, b T) bool { return a == b }
 
-func validKey[K comparable](k K) bool {
-	return comparableValue(reflect.ValueOf(&k).Elem()) && equalValues(k, k)
+func mayContainInterface(kind reflect.Kind) bool {
+	return kind == reflect.Interface || kind == reflect.Struct || kind == reflect.Array
 }
 
 // Interface fields in composite keys may contain slices, maps or functions.
@@ -384,8 +301,7 @@ func comparableValue(v reflect.Value) bool {
 			}
 		}
 	case reflect.Array:
-		kind := v.Type().Elem().Kind()
-		if kind == reflect.Interface || kind == reflect.Struct || kind == reflect.Array {
+		if mayContainInterface(v.Type().Elem().Kind()) {
 			for i := range v.Len() {
 				if !comparableValue(v.Index(i)) {
 					return false
@@ -398,180 +314,35 @@ func comparableValue(v reflect.Value) bool {
 	return true
 }
 
-func (q *KeyedLatest[K, T]) set(ctx context.Context, k K, v T) error {
-	done, round, err := q.trySet(k, v, nil)
-	if done {
-		return err
-	}
-	return q.blockSet(ctx, k, v, round)
-}
-
-// blockSet waits for a free slot under Block and retries trySet.
-func (q *KeyedLatest[K, T]) blockSet(ctx context.Context, k K, v T, round *writerRound) error {
-	q.mu.Lock()
-	q.waited++
-	q.mu.Unlock()
-	var timeout <-chan time.Time
-	if q.timeout > 0 {
-		t := time.NewTimer(q.timeout)
-		defer t.Stop()
-		timeout = t.C
-	}
-	for {
-		wake := q.space
-		if round != nil {
-			wake = round.signal
+func (q *KeyedLatest[K, T]) set(ctx context.Context, k K, v T, hash uint64) error {
+	var old keyedEntry[K, T]
+	var dropped bool
+	err := q.core.set(ctx, hash, func(i int) bool { return q.ring[i].key == k }, func(i int, kind writeKind) {
+		slot := &q.ring[i]
+		dropped = kind != insert
+		if kind == overwrite {
+			// Keep the original key in the ring, but report the incoming key to OnDrop.
+			old = keyedEntry[K, T]{k, slot.v}
+			slot.v = v
+			return
 		}
-		select {
-		case <-wake:
-		case <-q.done:
-		case <-ctx.Done():
-			q.reject(round)
-			return ctx.Err()
-		case <-timeout:
-			q.reject(round)
-			return ErrFull
+		if kind == evict {
+			old = *slot
 		}
-		done, next, err := q.trySet(k, v, round)
-		round = next
-		if done {
-			return err
-		}
-	}
-}
-
-// trySet does Set without waiting. It reports done false when the policy
-// is Block and the caller must wait. Queue writers wait for space, keyed
-// writers join a notification round so a new pending key also wakes them.
-func (q *KeyedLatest[K, T]) trySet(k K, v T, round *writerRound) (done bool, next *writerRound, err error) {
-	q.mu.Lock()
-	if round != nil {
-		q.writers.leave(round)
-	}
-	if q.closed {
-		q.mu.Unlock()
-		return true, nil, ErrQueueClosed
-	}
-	if i := q.lookup(k); i >= 0 {
-		old := q.ring[i].v
-		q.ring[i].v = v
-		q.pushed++
-		q.overwritten++
-		more := q.n < len(q.ring)
-		q.mu.Unlock()
-		if more {
-			q.space.notify()
-		}
-		if q.onDrop != nil {
-			q.onDrop(k, old)
-		}
-		return true, nil, nil
-	}
-	if q.n < len(q.ring) {
-		q.add(k, v)
-		more := q.n < len(q.ring)
-		q.mu.Unlock()
-		q.ready.notify()
-		if more {
-			q.space.notify() // pass the wake-up on to another blocked Set
-		}
-		return true, nil, nil
-	}
-	switch q.full {
-	case Reject:
-		q.rejected++
-		q.mu.Unlock()
-		return true, nil, ErrFull
-	case DropOldest: // full, so no Set has waited
-		old := q.removeHead()
-		q.evicted++
-		q.add(k, v)
-		q.mu.Unlock()
-		q.ready.notify()
+		*slot = keyedEntry[K, T]{k, v}
+	})
+	if dropped && q.onDrop != nil {
 		q.onDrop(old.key, old.v)
-		return true, nil, nil
-	case Block:
-		if q.buckets != nil {
-			next = q.writers.join()
-		}
-		q.mu.Unlock()
-		return false, next, nil
-	default: // validated by NewKeyedLatest
-		q.mu.Unlock()
-		return true, nil, errZeroKeyedLatest
 	}
+	return err
 }
 
-func (q *KeyedLatest[K, T]) reject(round *writerRound) {
-	q.mu.Lock()
-	if round != nil {
-		q.writers.leave(round)
-	}
-	q.rejected++
-	q.mu.Unlock()
-}
-
-func (q *KeyedLatest[K, T]) bucket(k K) uint64 {
-	return maphash.Comparable(q.seed, k) % uint64(len(q.buckets))
-}
-func (q *KeyedLatest[K, T]) lookup(k K) int {
-	if q.buckets != nil {
-		for pos := q.buckets[q.bucket(k)]; pos != 0; pos = q.next[pos-1] {
-			if q.ring[pos-1].key == k {
-				return pos - 1
-			}
-		}
-	}
-	return -1
-}
-
-// add appends k; q.mu must be held and a slot free.
-func (q *KeyedLatest[K, T]) add(k K, v T) {
-	i := (q.head + q.n) % len(q.ring)
-	q.ring[i] = keyedEntry[K, T]{k, v}
-	if q.buckets != nil {
-		b := q.bucket(k)
-		q.next[i] = q.buckets[b]
-		q.buckets[b] = i + 1
-		q.writers.notify()
-	}
-	q.n++
-	q.pushed++
-}
-
-// removeHead removes the oldest key; q.mu must be held and a key pending.
-func (q *KeyedLatest[K, T]) removeHead() keyedEntry[K, T] {
-	e := q.ring[q.head]
-	q.ring[q.head] = keyedEntry[K, T]{}
-	if q.buckets != nil {
-		link := &q.buckets[q.bucket(e.key)]
-		for *link != q.head+1 {
-			link = &q.next[*link-1]
-		}
-		*link = q.next[q.head]
-		q.writers.notify()
-	}
-	q.head = (q.head + 1) % len(q.ring)
-	q.n--
-	return e
-}
-
-// pop removes the oldest key if there is one and passes the wake-ups on.
-func (q *KeyedLatest[K, T]) pop() (keyedEntry[K, T], bool, bool) {
-	q.mu.Lock()
-	if q.n == 0 {
-		closed := q.closed
-		q.mu.Unlock()
-		return keyedEntry[K, T]{}, false, closed
-	}
-	e := q.removeHead()
-	more := q.n > 0
-	q.mu.Unlock()
-	q.space.notify()
-	if more {
-		q.ready.notify()
-	}
-	return e, true, false
+func (q *KeyedLatest[K, T]) pop(ctx context.Context, wait bool) (e keyedEntry[K, T], ok bool, err error) {
+	ok, err = q.core.pop(ctx, wait, func(i int) {
+		e = q.ring[i]
+		q.ring[i] = keyedEntry[K, T]{}
+	})
+	return e, ok, err
 }
 
 // Pop removes the oldest pending key and returns it with its newest value,
@@ -582,30 +353,14 @@ func (q *KeyedLatest[K, T]) Pop(ctx context.Context) (k K, v T, err error) {
 	if q.ring == nil {
 		return k, v, errZeroKeyedLatest
 	}
-	for {
-		e, ok, closed := q.pop()
-		if ok {
-			return e.key, e.v, nil
-		}
-		if closed {
-			return k, v, ErrQueueClosed
-		}
-		select {
-		case <-q.ready:
-		case <-q.done:
-		case <-ctx.Done():
-			return k, v, ctx.Err()
-		}
-	}
+	e, _, err := q.pop(ctx, true)
+	return e.key, e.v, err
 }
 
 // TryPop removes the oldest pending key and returns it with its newest
 // value if there is one.
 func (q *KeyedLatest[K, T]) TryPop() (k K, v T, ok bool) {
-	if q.ring == nil {
-		return k, v, false
-	}
-	e, ok, _ := q.pop()
+	e, ok, _ := q.pop(context.Background(), false)
 	return e.key, e.v, ok
 }
 
@@ -629,36 +384,15 @@ func (q *KeyedLatest[K, T]) TakePending(fn func(K, T)) int {
 // Close closes the KeyedLatest; see [KeyedLatest]. It is idempotent, runs
 // no user code and always returns nil.
 func (q *KeyedLatest[K, T]) Close() error {
-	if q.done == nil {
-		return nil
-	}
-	q.mu.Lock()
-	closeMailbox(&q.closed, q.done)
-	q.mu.Unlock()
+	q.core.close()
 	return nil
 }
 
 // Len returns the number of pending keys.
-func (q *KeyedLatest[K, T]) Len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.n
-}
+func (q *KeyedLatest[K, T]) Len() int { return q.core.len() }
 
 // Cap returns the capacity.
 func (q *KeyedLatest[K, T]) Cap() int { return len(q.ring) }
 
 // Stats returns the counters.
-func (q *KeyedLatest[K, T]) Stats() KeyedLatestStats {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return KeyedLatestStats{
-		Pushed:      q.pushed,
-		Overwritten: q.overwritten,
-		Evicted:     q.evicted,
-		Rejected:    q.rejected,
-		Waited:      q.waited,
-		Len:         q.n,
-		Cap:         len(q.ring),
-	}
-}
+func (q *KeyedLatest[K, T]) Stats() KeyedLatestStats { return q.core.snapshot() }
